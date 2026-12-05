@@ -15,6 +15,14 @@
 
 ## [Unreleased]
 
+> 暂无未发布变更。
+
+---
+
+## [v0.3.3] - 2026-12-05
+
+本版本为补丁发布：根治“字符串字面量里的斜杠 / 系统目录文本被误判为路径”（日志清单 1–11 的残余根因），并封堵反斜杠转义绕过系统目录硬封锁。
+
 ### Security
 - 封堵**反斜杠转义斜杠绕过系统目录硬封锁**：`cat \/etc\/shadow` 在非引号状态下保留反斜杠，绝对路径判定失效，而远端 shell 实际执行 `cat /etc/shadow`。分词器 `shellFields()` 现在按 shell 语义消费转义符（只写被转义字符）；20 种编码/拼接绕过手法（空引号拼接、`//`、glob、`..` 拼接、引号包裹的挂载 `-v "/etc:/c"`、解释器脚本内路径等）实测全部仍被拦。
 - 引号字面量豁免引入三条例外，防止"加引号即绕过"：`cat '/etc/shadow'` 等以 `/` 开头的真实路径、`curl -d '@/etc/shadow'` 的 `@` 读文件、宿主机挂载参数仍走完整门禁；`sh`/`bash`/`python3 -c`/`ssh` 等解释器额外扫描脚本文字中独立词与内层引号里的系统目录路径。
@@ -134,6 +142,8 @@
 
 ---
 
+[v0.3.3]: https://github.com/heavymetal0/ssh-mcp-go/releases/tag/v0.3.3
+[v0.3.2]: https://github.com/heavymetal0/ssh-mcp-go/releases/tag/v0.3.2
 [v0.3.1]: https://github.com/heavymetal0/ssh-mcp-go/releases/tag/v0.3.1
 [v0.3.0]: https://github.com/heavymetal0/ssh-mcp-go/releases/tag/v0.3.0
 [v0.2.0]: https://github.com/heavymetal0/ssh-mcp-go/releases/tag/v0.2.0
