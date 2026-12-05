@@ -159,7 +159,7 @@ go build -o ssh-mcp-go .                   # 编译
 | `username` | 字符串 | ✅ | 登录用户名。 |
 | `password` | 字符串 | 二选一 | 登录密码。 |
 | `private_key` | 字符串 | 二选一 | 私钥文件路径（如 `~/.ssh/id_ed25519`），支持 `~`。与 `password` 可同时配置。 |
-| `allow_commands` | 字符串数组 | 否 | 允许的命令**首词**列表。**省略即用程序内置的 100 个安全常用命令**；写了则整体替换默认值。无需正则、无需写子命令（见 6.3）。 |
+| `allow_commands` | 字符串数组 | 否 | 允许的命令**首词**列表。**省略即用程序内置的安全常用命令白名单**；写了则整体替换默认值。无需正则、无需写子命令（见 6.3）。 |
 | `roots` | 字符串数组 | ✅ | 受保护根目录。命令里的路径参数与所有 SFTP 操作默认必须落在这些目录内。建议带尾斜杠，如 `"/volume/docker/"`。 |
 | `dir_policy` | 字符串 | 否 | 目录权限模式：`off` / `strict` / `read_beyond`。默认（空值按最严格）`strict`；**推荐 `read_beyond`**。详见 4.3。 |
 | `read_only` | 布尔 | 否 | `true` 禁止一切写/改命令与有写副作用的子命令，默认 `false`。 |
@@ -190,10 +190,19 @@ go build -o ssh-mcp-go .                   # 编译
 | 含 `..` 路径分量的任意参数 | 一律硬拦截（按分量精确判断，`a..b`、`v1..2.tar.gz`、`Wan2.2..backup` 等合法文件名**不会**被误判） |
 | 相对路径（`./data`、`dir/file`） | 不做 `roots` 判定（依赖远端 cwd），与 `cat file` 这类无斜杠相对路径行为一致；仍拦 `..` 穿越 |
 | 含 `/` 但并非路径的文本 | 放行：`sed 's/a/b/'`、`date +%Y/%m/%d`、`docker logs --since 2024/01/01`、`grep "foo/bar"`、`jq '.a / .b'`、`tar ... .` 等 |
+| **成对引号包裹的字符串字面量** | **按命令语义豁免**：`grep 'path=/etc/passwd'`、`curl -d 'file=/etc/shadow'`、`echo 'FOO=/usr/bin/env'`、`python3 -c "print('x=/etc/hosts')"`、`curl -A 'SynologyPhotos/2.4.2'`、sed/awk/jq 的模式与脚本，都只是文本内容，不做路径门禁。分词器按 shell 语义处理引号内空格与 `\` 转义，不再把 `"hello world /x"` 拆碎误判 |
 | `docker exec/run/create` 容器名之后的容器内命令路径 | 不受宿主机 `roots`/系统目录约束（如 `docker exec -it c /bin/bash`）；但容器名**之前**的宿主机挂载参数（`-v /etc:/c`、`--mount src=/etc`）仍严格校验 |
 | `remote:path`（rclone / docker cp 等） | `roots` 只校验冒号前的宿主机侧片段；冒号后路径不做 roots 判定，但恰好以 `/etc` 等系统目录开头时仍会被 `protected_dirs` 命中（可按需调整黑名单） |
+| 用**绝对路径调用命令** | `/sbin/ifconfig`、`/usr/bin/nc`、群晖 `/var/packages/.../docker` 等按 **basename** 匹配白名单，无需为每个安装路径单独登记（解决 TOML 白名单膨胀） |
+
+**引号豁免的三条例外**（防止加引号绕过硬封锁）：
+1. `cat '/etc/shadow'`、`docker -v '/etc:/c'` 等**以 `/` 开头的真实路径参数**仍走完整门禁；
+2. `curl -d '@/etc/shadow'`（`@` 前缀读文件）、`cat '../etc/shadow'`（`..` 穿越）、`--mount 'src=/etc,...'`（宿主机挂载）一律拦；
+3. `sh`/`bash`/`python3 -c`/`ssh` 等**解释器**会把引号内容当脚本执行，因此会额外扫描其中独立词与内层引号里的系统目录路径（`sh -c 'cat /etc/shadow'`、`python3 -c "open('/etc/shadow')"` 仍拦）。注意这是尽力而为：解释器本就能运行任意子程序，见 8. 安全模型。
 
 > 想让门禁真正生效，**请尽量用绝对路径**；相对路径只做穿越与系统目录检查。本服务是意图级门禁，不是沙箱（见 8. 安全模型）。
+>
+> **仍不支持的 shell 语法**：`for`/`while` 循环、heredoc 多行、复合函数体。它们会被按 `;` `&&` `|` 换行拆段逐段校验，循环体/内容行的首词不在白名单即拒。刻意不把 `for`/`do`/`done` 加进白名单——那等于允许任意命令藏在循环体里绕过逐段校验。需要多行脚本时请写成脚本文件落盘后执行。
 
 ### 4.4 完整配置示例
 
@@ -204,7 +213,7 @@ cp ssh-mcp.example.toml ssh-mcp.toml
 # 编辑 ssh-mcp.toml：改 host / port / username / 认证凭据 / roots
 ```
 
-核心骨架（精简版，`allow_commands` 省略即用内置 100 命令）：
+核心骨架（精简版，`allow_commands` 省略即用内置命令白名单）：
 
 ```toml
 [defaults]
@@ -254,7 +263,7 @@ read_only  = false
 | 7 | 受保护根目录 | 必须绝对路径，如 `/volume/docker/` |
 | 8 | 目录权限模式 | `off`/`strict`/`read_beyond`，回车默认 `read_beyond` |
 | 9 | 是否只读 | `yes`/`no`，回车默认 `no` |
-| 10 | 允许的命令 | 回车用内置 100 命令默认列表，或逗号分隔自定义 |
+| 10 | 允许的命令 | 回车用内置命令默认白名单，或逗号分隔自定义 |
 
 最后一步完成后，程序自动写出配置文件（`chmod 600`、原子替换）、重载、启动热重载监听，并提示"现在可以直接使用工具了"。
 
@@ -338,7 +347,7 @@ read_only  = false
 
 1. **复合命令逐段校验**：按 `;` `&&` `||` `|` 换行拆分，每段单独过白名单，堵住 `ls ; rm -rf ...` 借首词夹带。
 2. **危险语法硬拒绝**：`$()`、反引号、进程替换 `<( >(`、未闭合引号一律拒绝，不进审批流。
-3. **命令首词白名单 + 前缀剥离**：`allow_commands` 精确匹配；`sudo`/`env`/`nohup`/`setsid`/`nice`/`command` 等前缀剥离后用真实命令校验，防止借包装命令绕过。
+3. **命令首词白名单 + 前缀剥离**：`allow_commands` 精确匹配；绝对路径调用按 basename 匹配（无需重复登记）；`sudo`/`env`/`nohup`/`setsid`/`nice`/`command` 等前缀剥离后用真实命令校验，防止借包装命令绕过。
 4. **写命令与写子命令识别**：内建写/改命令集合，以及 `docker rm/up/down`、`systemctl restart`、`curl -o`、`find -delete` 等带写副作用的子命令，均受 `read_only` 与 roots 约束。
 5. **路径门禁**：按 `dir_policy` 区分读/写；绝对路径要求落在 roots 内，`..` 穿越与系统目录一律硬拦截。复合参数按 `:` `,` `=` 拆分逐片段检查，堵住冒号绕过；`-v host:container`、`--mount src=...` 的宿主机侧路径同样受 roots 约束。相对路径与"含 `/` 但不是路径"的参数（sed 表达式、日期格式、正则、jq 除号、引号内字符串等）不做 roots 判定，详见 4.3「路径判定的已知边界」。
 6. **系统目录硬封锁**：`dir_policy` 启用时，`protected_dirs` 黑名单（默认 13 个系统目录）内的路径一律禁止，审批也无法放宽；该列表可在配置里调整或释放，`dir_policy=off` 则整体关闭目录门禁。
@@ -356,7 +365,7 @@ read_only  = false
 ### 场景 A：没有 `ssh-mcp.toml`
 
 1. 调用 `setup-wizard`，把返回的每个问题依次向用户提问，将答案通过 `answer` 传回，走完 10 步；或
-2. 直接询问用户必要的连接信息，手写 TOML 到配置路径（参考 4.4 模板）。关键项：`name`/`host`/`port`/`username`/`password` 或 `private_key`/`roots`。**`allow_commands` 可省略**，程序会用内置 100 命令；`dir_policy` 建议 `read_beyond`。省略 `allow_commands` 后若通过审批放行新命令，程序会自动把数组补写进配置，无需你手工编辑。
+2. 直接询问用户必要的连接信息，手写 TOML 到配置路径（参考 4.4 模板）。关键项：`name`/`host`/`port`/`username`/`password` 或 `private_key`/`roots`。**`allow_commands` 可省略**，程序会用内置命令白名单；`dir_policy` 建议 `read_beyond`。省略 `allow_commands` 后若通过审批放行新命令，程序会自动把数组补写进配置，无需你手工编辑。
 3. 配置写好后会热重载生效，随后即可调用工具。建议先调 `list-servers` 确认服务器已就绪。
 
 ### 场景 B：命令/路径被拦截
@@ -369,8 +378,9 @@ read_only  = false
 
 - `server` 参数可省略（默认第一个服务器）；多服务器时填 `name`，填错会明确报错。
 - 时长参数用 Go 格式：`30s`/`5m`/`2h`。
-- `upload`/`download` 的 `local` 路径是 **Agent 所在机器**的本地路径；`remote` 是 SSH 服务器上的路径，须落在 roots 内。
+- `upload`/`download` 的 `local` 路径是 **Agent 所在机器**的本地路径；`remote` 是 SSH 服务器上的路径，须落在 roots 内，且必须是**绝对路径**（相对路径与 `~` 会被明确拒绝并给出提示）。
 - `dir-sync` 的 `direction` 决定 `src`/`dst` 的本地/远程语义；`upload` 时远程侧按**写**校验，注意越界会被拦。
+- **`download` 报 `file does not exist` 的排查**：程序不改写路径，SFTP 侧原样接收 `remote`。群晖等 NAS 常把 SFTP **chroot 到某个共享文件夹**，导致 shell 里的 `/volume2/docker/x` 在 SFTP 命名空间中并不存在。排查顺序：① 用 `list-remote` 传 `/` 看实际可见的顶层目录；② 若可见的是 `docker` 而非 `volume2`，把 `remote` 改成 `/docker/x`；③ 同时把 `roots` 配成 **SFTP 可见的绝对路径**（如 `/docker/`），使策略校验与实际文件系统一致。另需确认 NAS 已启用 **SFTP subsystem**（旧版 ssh-mcp 曾因未启用而无法传文件）。这是环境/配置映射问题，不是代码里的"根映射"逻辑。
 - `port-forward` 的 `remote` 从 **SSH 服务器视角**解析（例如 NAS 上某服务是 `127.0.0.1:5000`）；本地监听只会绑在 `127.0.0.1`，用完及时 `stop`。
 - 复合命令用 `;`/`|`/`&&` 拼接时，每一段的命令都必须在白名单内，路径也要合法。
 
@@ -380,7 +390,8 @@ read_only  = false
 
 - **这是意图级门禁，不是完整 shell 解析器，也不是沙箱**：命令名白名单不隔离命令内部行为。一旦 `allow_commands` 含 `bash` / `sh` / `python3` / `ssh` 等解释器或远程执行器，它们照样能运行任意子程序（`-c` 里的字符串不会被二次逐段解析）。生产环境建议从白名单里删掉这些命令。
 - **路径校验发生在本地字符串层面**：不做远程 `realpath` 解析，远程符号链接若指向 roots 之外，仍可能被读到/写到。
-- **路径词法识别**：含 `/` 或 `..` 的参数才视为路径；`-v /etc:/etc` 这类复合挂载已按 `:` 拆分逐段检查，但更花哨的 shell 变量展开不在支持范围。
+- **路径词法识别**：只有绝对路径才与 `roots`/`protected_dirs` 比较；`-v /etc:/etc` 这类复合挂载已按 `:` `,` `=` 拆分逐段检查。相对路径、引号内的字符串字面量、shell 变量展开不做路径判定（详见 4.3）。命令替换 `$()` / 反引号 / 进程替换一律硬拒绝。
+- **引号字面量不代表安全隔离**：`grep 'path=/etc/passwd'` 被放行是因为它只是搜索文本；`sh -c 'cat /etc/shadow'` 会被拦是额外扫描的结果。但解释器能用 `chr(47)`、hex、base64 等编码拼接路径绕过静态文本匹配——这类 bypass 无法靠字符串策略根治，属于意图级门禁的既定边界。**不要依赖本工具做多租户隔离或防恶意调用方。**
 - **交互式命令**：`top`/`htop`/`vi`/`less` 等需要 TTY 的命令在非交互 SSH session 中可能无法正常使用或会阻塞。
 - **审批只保留最近一条 pending**（MVP 设计）：连续多次拦截以最后一次为准，且 10 分钟后过期；不支持按 ID 批准多条。
 - **`transport` 为预留字段**：当前版本未参与逻辑；`sftp_timeout` 已实际生效。

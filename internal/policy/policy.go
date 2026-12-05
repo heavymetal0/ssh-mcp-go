@@ -32,6 +32,7 @@ var writeCommands = map[string]bool{
 	"kill": true, "pkill": true,
 	"bash": true, "sh": true, "python3": true, "python": true,
 	"pip3": true, "pip": true, "ssh": true,
+	"unzip": true, "zip": true, "7z": true, "7za": true,
 	"nohup": true, "setsid": true,
 }
 
@@ -142,13 +143,15 @@ func ValidateCommand(allowCommands, roots, protectedDirs []string, readOnly bool
 }
 
 func validateSegment(allowCommands, roots, protectedDirs []string, readOnly bool, dirPolicy string, seg shellSegment) CommandResult {
-	fields := strings.Fields(seg.text)
+	// 必须用引号感知分词：strings.Fields 会把 echo "hello world /etc/shadow"
+	// 拆成三个 token，其中 /etc/shadow" 被误当路径命中系统目录硬封锁。
+	fields := shellFields(seg.text)
 	if len(fields) == 0 {
 		return CommandResult{Allowed: true}
 	}
 	cmdFields := stripPrefixes(fields)
 	first := cmdFields[0]
-	if !slices.Contains(allowCommands, first) {
+	if !commandAllowed(allowCommands, first) {
 		return CommandResult{
 			Blocked:    true,
 			Reason:     fmt.Sprintf("命令 %q 不在 allow_commands 允许列表", first),
@@ -181,6 +184,18 @@ func validateSegment(allowCommands, roots, protectedDirs []string, readOnly bool
 		// jq '.a / .b' 经 strings.Fields 会把除号拆成独立的 "/" token，
 		// 它不是根目录引用；仅对表达式型命令豁免，ls / 等仍按 roots 判定。
 		if f == "/" && expressionCommands[first] {
+			continue
+		}
+		// 成对引号包裹的参数：按命令语义区分"文本/模式/脚本"与"真实路径"。
+		// 这是修复日志清单 1-11 的核心——旧版用朴素文本扫描，把引号里的
+		// 斜杠、系统目录字样一律当路径，逼出 chr(47)/hex/base64 等绕过手法。
+		if exempt, hit := quotedLiteralVerdict(f, protectedDirs, first); exempt {
+			if hit != "" {
+				return CommandResult{
+					Blocked: true,
+					Reason:  fmt.Sprintf("路径 %q 命中系统目录或目录穿越，已被拦截", hit),
+				}
+			}
 			continue
 		}
 		if !looksLikePath(f) {
@@ -222,6 +237,12 @@ func ValidateSftpPath(roots, protectedDirs []string, dirPolicy, op, p string) Pa
 	}
 	if hasDotDot(p) {
 		return PathResult{Allowed: false, Reason: fmt.Sprintf("路径 %q 含目录穿越，已被拦截", p)}
+	}
+	// SFTP 路径必须是远端绝对路径：相对路径与 ~ 依赖 SFTP 会话的 cwd，
+	// 无法与 roots 比较。这里给出可操作提示，避免只回一句含糊的"越权"。
+	if !filepath.IsAbs(unquote(p)) {
+		return PathResult{Allowed: false, Reason: fmt.Sprintf(
+			"路径 %q 不是绝对路径，SFTP 需要远端绝对路径。若 NAS 的 SFTP 启用了 chroot（常见于群晖），shell 里的 /volume2/docker/x 在 SFTP 侧可能应为 /docker/x；请先用 list-remote 探测实际可见目录，并把 roots 配成 SFTP 可见的绝对路径", p)}
 	}
 	isWrite := op == "write"
 	if dp == DirReadBeyond && !isWrite {
@@ -693,6 +714,228 @@ func containerContextStart(first string, args []string) int {
 	}
 	i++      // 跳过容器名 / 镜像名本身
 	return i // 之后即容器内命令及其参数
+}
+
+// commandAllowed 判断命令首词是否在白名单内。
+// 绝对路径调用（群晖 /var/packages/.../docker、/sbin/ifconfig、/usr/bin/nc 等）
+// 按 basename 匹配，根治"同一命令的裸名与每个安装路径都要分别登记"导致的
+// TOML 白名单膨胀。白名单放行的是"命令名"而非路径，这是既有意图级门禁边界
+// （见 README 安全模型）；命令替换、未闭合引号等已在分段阶段硬拒。
+func commandAllowed(allowCommands []string, first string) bool {
+	name := unquote(first)
+	if slices.Contains(allowCommands, name) {
+		return true
+	}
+	if filepath.IsAbs(name) && slices.Contains(allowCommands, filepath.Base(name)) {
+		return true
+	}
+	return false
+}
+
+// scriptRunners 是"会把引号内容当命令/脚本执行"的命令。对它们的引号字面量
+// 额外做一次系统目录/穿越检查，防止 sh -c 'cat /etc/shadow'、
+// python3 -c "open('/etc/shadow')" 借字符串豁免绕过硬封锁。
+var scriptRunners = map[string]bool{
+	"sh": true, "bash": true, "dash": true, "zsh": true, "ksh": true,
+	"python": true, "python3": true, "perl": true, "ruby": true,
+	"node": true, "php": true, "ssh": true, "eval": true, "xargs": true,
+}
+
+// patternCommands 的引号参数是"模式 / 表达式 / 输出文本"，不是文件路径。
+// sed -i '/ddns-go/d' f、grep 'path=/etc/passwd' f、awk '{print}' f、
+// echo "hello world" 之类必须豁免；它们读的是引号里的文本，不是该路径的文件。
+// 注意真正的路径参数（cat '...'、ls '...'）不在此列，仍走完整门禁。
+var patternCommands = map[string]bool{
+	"grep": true, "egrep": true, "fgrep": true, "sed": true, "awk": true,
+	"jq": true, "find": true, "cut": true, "tr": true, "sort": true,
+	"uniq": true, "column": true, "paste": true, "diff": true, "strings": true,
+	"echo": true, "printf": true, "date": true,
+}
+
+// quotedLiteralVerdict 判定成对引号包裹的参数：
+//
+//	exempt=true  → 只是文本/模式/表达式，跳过路径门禁；
+//	hit != ""    → 命中系统目录或穿越，必须拦截；
+//	(false, "")  → 是真实路径参数，继续走完整门禁。
+//
+// 判断顺序刻意把"挂载参数 / 穿越 / 脚本内路径"放在豁免之前，避免加引号绕过。
+func quotedLiteralVerdict(raw string, protectedDirs []string, first string) (bool, string) {
+	if !isQuotedToken(raw) {
+		return false, ""
+	}
+	s := unquote(raw)
+	// 1) 宿主机挂载参数（--mount src=/etc、-v /etc:/c）即便带引号也要校验。
+	for _, h := range hostSidePaths(s) {
+		if strings.HasPrefix(h, "/") {
+			return false, ""
+		}
+	}
+	// 2) 目录穿越一律拦。
+	if hasDotDot(s) {
+		return true, s
+	}
+	// 3) curl -d '@/etc/shadow' 之类：@ 前缀是"从文件读取"，按路径处理。
+	if strings.HasPrefix(s, "@") {
+		p := s[1:]
+		if filepath.IsAbs(p) && (isProtected(protectedDirs, p) || hasDotDot(p)) {
+			return true, p
+		}
+		return false, ""
+	}
+	// 4) 解释器：扫描脚本内容里独立词与内层引号路径，命中即拦。
+	if scriptRunners[first] {
+		return true, quotedSystemPath(raw, protectedDirs)
+	}
+	// 5) 模式/文本命令：引号参数一律豁免（路径参数以裸 token 传入，仍受门禁）。
+	if patternCommands[first] {
+		return true, ""
+	}
+	// 6) 以 / 开头的是真实路径参数（cat '/etc/shadow'），交给完整门禁。
+	if strings.HasPrefix(s, "/") {
+		return false, ""
+	}
+	// 7) 其余纯文本（curl -H 'Content-Type: ...'、curl -d 'file=...'）豁免。
+	return true, ""
+}
+
+func isQuotedToken(raw string) bool {
+	if len(raw) < 2 {
+		return false
+	}
+	q := raw[0]
+	return (q == '\'' || q == '"') && raw[len(raw)-1] == q
+}
+
+// quotedSystemPath 返回解释器脚本文字里"真正作为路径出现"的系统目录。
+// 同时检查两类，避免只查一类被绕过：
+//   - 独立词：sh -c 'cat /etc/shadow'、(cat /etc/shadow)；
+//   - 内层引号路径：python3 -c "open('/etc/shadow')"、exec(open('/etc/passwd'))。
+//
+// print('x=/etc/hosts') 里内层引号内容是 x=/etc/hosts，不以 / 开头，
+// 不会被误判——这正是"字符串文本"与"路径参数"的分界。
+func quotedSystemPath(raw string, protectedDirs []string) string {
+	check := func(w string) bool {
+		w = strings.TrimSpace(w)
+		return filepath.IsAbs(w) && (hasDotDot(w) || isProtected(protectedDirs, w))
+	}
+	words := strings.FieldsFunc(unquote(raw), func(r rune) bool {
+		return r == ' ' || r == '\t' || r == '\n' || r == ';' || r == '|' || r == '&'
+	})
+	for _, w := range words {
+		w = strings.Trim(w, "()<>\"'`,;")
+		if check(w) {
+			return w
+		}
+	}
+	for _, inner := range quotedPairs(raw) {
+		if check(inner) {
+			return inner
+		}
+	}
+	return ""
+}
+
+// quotedPairs 提取字符串里所有成对引号包裹的内容（含最外层与内层）。
+// 全部交给调用方检查：外层如 open('/etc/shadow') 不以 / 开头自然不命中，
+// 内层 /etc/shadow 才是真正需要拦的路径。
+func quotedPairs(raw string) []string {
+	var out []string
+	// 单/双引号各自独立配对：Python 常写成 python3 -c "open('/etc/shadow')"，
+	// 外层双引号里嵌单引号路径；若按 shell 语义把内层单引号当普通字符，
+	// 就会漏掉真正的路径。这里只做"提取候选文本"，多提取不会造成误拦。
+	inS, inD := false, false
+	startS, startD := -1, -1
+	for i := 0; i < len(raw); i++ {
+		switch raw[i] {
+		case '\'':
+			if !inS {
+				inS, startS = true, i
+			} else {
+				inS = false
+				out = append(out, raw[startS+1:i])
+			}
+		case '"':
+			if !inD {
+				inD, startD = true, i
+			} else {
+				inD = false
+				out = append(out, raw[startD+1:i])
+			}
+		}
+	}
+	return out
+}
+
+// shellFields 按 shell 语义分词：引号内的空白不切分，引号字符保留在 token 中
+// （供 unquote / isQuotedLiteral 判定）。splitShellSegments 已保证引号闭合、
+// 且不含命令替换，这里只需处理引号与转义。
+//
+// 相比 strings.Fields，避免把 echo "hello world /etc/shadow" 拆成
+// "hello / world / /etc/shadow" 三个 token，导致最后一段被当成路径命中
+// 系统目录硬封锁（旧版误拦的主要来源之一）。
+func shellFields(s string) []string {
+	var out []string
+	var cur strings.Builder
+	inSingle, inDouble, escaped := false, false, false
+	started := false
+	flush := func() {
+		if started {
+			out = append(out, cur.String())
+			cur.Reset()
+			started = false
+		}
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if escaped {
+			cur.WriteByte(c)
+			escaped = false
+			started = true
+			continue
+		}
+		if inSingle {
+			cur.WriteByte(c)
+			started = true
+			if c == '\'' {
+				inSingle = false
+			}
+			continue
+		}
+		if inDouble {
+			cur.WriteByte(c)
+			started = true
+			if c == '\\' {
+				escaped = true
+			} else if c == '"' {
+				inDouble = false
+			}
+			continue
+		}
+		switch c {
+		case '\\':
+			// 非引号状态下的反斜杠是 shell 转义符，必须消费掉（只写被转义的
+			// 那个字符）。否则 cat \/etc\/shadow 会保留成 \/etc\/shadow，
+			// 绝对路径判定失效，而远端 shell 实际执行的是 cat /etc/shadow，
+			// 构成绕过系统目录硬封锁的漏洞。
+			escaped = true
+			started = true
+		case '\'':
+			cur.WriteByte(c)
+			inSingle = true
+			started = true
+		case '"':
+			cur.WriteByte(c)
+			inDouble = true
+			started = true
+		case ' ', '\t', '\n', '\r':
+			flush()
+		default:
+			cur.WriteByte(c)
+			started = true
+		}
+	}
+	flush()
+	return out
 }
 
 func IsWriteCommand(name string) bool { return writeCommands[name] }

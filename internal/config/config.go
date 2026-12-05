@@ -135,25 +135,33 @@ var DefaultAllowCommands = []string{
 	// ── 网络诊断 / 连通性（只读低危）──
 	"ping", "traceroute", "traceroute6", "mtr", "nslookup", "dig", "host",
 	"curl", "wget", "openssl", "echo", "sleep",
+	"nc", "ncat", "netcat", "iptables", "ip6tables",
 
-	// ── 文件与文本查看（只读）──
+	// ── 文件与文本查看 / 编码转换（只读）──
 	"ls", "cat", "head", "tail", "grep", "egrep", "wc", "stat", "find", "file",
 	"less", "more", "tree", "strings", "nl", "diff",
 	"awk", "cut", "sort", "uniq", "tr", "jq", "column", "paste",
+	"base64", "xxd", "printf",
 
 	// ── 服务 / 套件状态查询（只读）──
 	"systemctl", "synoservice", "synoservicecfg", "synopkg",
 
 	// ── 容器（docker 子命令由程序放行，如 ps / compose up）──
-	"docker",
+	"docker", "docker-compose",
 
 	// ── 写 / 改类（受 read_only 与 roots 双重约束）──
 	"kill", "pkill", "mkdir", "cp", "mv", "rm", "rmdir", "tar", "touch", "ln",
 	"chmod", "chown", "chgrp", "rsync", "rclone", "dd", "truncate", "install",
 	"patch", "tee", "sed", "vi", "vim", "nano",
-	"bash", "sh", "nohup", "setsid", "python3", "pip3", "pip", "ssh",
+	"bash", "sh", "nohup", "setsid", "python", "python3", "pip3", "pip", "ssh",
 	// 注：sudo / env / nohup 等前缀由策略层自动剥离，其后真实命令仍须在本列表内。
+	// 绝对路径调用（/sbin/ifconfig、群晖 /var/packages/.../docker）由策略层按
+	// basename 匹配本白名单，无需再为每个安装路径重复登记。
 }
+
+// 注：压缩/解压命令（zip/unzip/7z 等）在部分 NAS 上并未安装；是否加入默认
+// 白名单取决于目标机器。FOR/DO/DONE、heredoc 属于 shell 语法关键字而非命令，
+// 放行它们等于允许任意命令藏在循环体里，会击穿"逐段校验"，故刻意不加入。
 
 // DefaultDefaults 返回一组合理的默认超时/连接参数。
 func DefaultDefaults() Defaults {

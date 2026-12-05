@@ -15,7 +15,24 @@
 
 ## [Unreleased]
 
-> 暂无未发布变更。
+### Security
+- 封堵**反斜杠转义斜杠绕过系统目录硬封锁**：`cat \/etc\/shadow` 在非引号状态下保留反斜杠，绝对路径判定失效，而远端 shell 实际执行 `cat /etc/shadow`。分词器 `shellFields()` 现在按 shell 语义消费转义符（只写被转义字符）；20 种编码/拼接绕过手法（空引号拼接、`//`、glob、`..` 拼接、引号包裹的挂载 `-v "/etc:/c"`、解释器脚本内路径等）实测全部仍被拦。
+- 引号字面量豁免引入三条例外，防止"加引号即绕过"：`cat '/etc/shadow'` 等以 `/` 开头的真实路径、`curl -d '@/etc/shadow'` 的 `@` 读文件、宿主机挂载参数仍走完整门禁；`sh`/`bash`/`python3 -c`/`ssh` 等解释器额外扫描脚本文字中独立词与内层引号里的系统目录路径。
+
+### Fixed
+- 修复**字符串字面量里的斜杠/系统目录文本被误判为路径**（日志清单 1-11 的残余根因）。改动：
+  - 分词器由 `strings.Fields` 换成引号感知的 `shellFields()`，引号内空格不再被拆碎（`echo "hello world /etc/shadow"` 曾被拆出 `/etc/shadow"` 命中硬封锁）；
+  - 新增 `quotedLiteralVerdict()`，按命令语义区分"文本/模式/脚本"与"真实路径参数"：`grep 'path=/etc/passwd'`、`curl -d 'file=/etc/shadow'`、`echo 'FOO=/usr/bin/env'`、`python3 -c "print('x=/etc/hosts')"`、`sed -i '/ddns-go/d' f`、UA `SynologyPhotos/2.4.2`、CIDR `10.8.0.0/24`、M3U `udp/`、content-type、base64 等**全部放行**，不再需要 `chr(47)` / hex / base64 绕过；
+  - 解释器脚本内藏系统目录（`sh -c 'cat /etc/shadow'`、`python3 -c "open('/etc/shadow')"`）仍硬拦。
+- 修复**绝对路径调用命令必须为每个安装路径重复登记**：`commandAllowed()` 新增 basename 匹配，`/sbin/ifconfig`、`/usr/bin/nc`、群晖 `/var/packages/.../docker` 等直接按命令名匹配白名单。
+- `read_only` 补上 `python` 与压缩/解压类命令的写判定；新增 `iptables` 等不误伤只读查询（`-L`）。
+
+### Added
+- 默认命令白名单补入日志中实际出现过、此前缺失的命令：`nc` / `ncat` / `netcat`、`iptables` / `ip6tables`、`base64` / `xxd` / `printf`、`docker-compose`、`python`。**未加入** `for`/`do`/`done`（shell 语法，放行等于允许任意命令藏在循环体里绕过逐段校验）、`unzip` / `ipset`（目标 NAS 未安装、审计已移除，不凭"预期会用到"回加）。
+
+### Changed
+- `ValidateSftpPath` 对相对路径与 `~` 不再只回含糊的"越权"，改为明确提示"需远端绝对路径"并说明群晖 SFTP chroot 的路径映射排查步骤。
+- README 补充「字符串字面量豁免的三条例外」「仍不支持的 shell 语法」「`download` 报 `file does not exist` 的排查顺序」；修正"内置 100 命令"等过时表述（白名单现为 110 条）；明确记录编码绕过无法靠字符串策略根治这一边界。
 
 ---
 
