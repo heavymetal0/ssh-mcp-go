@@ -15,9 +15,22 @@
 
 ## [Unreleased]
 
+### Added
+- 新增 `[defaults].protected_dirs` 配置项：**系统目录硬封锁黑名单从程序硬编码移入 TOML 配置**。此前 13 个系统目录写死在 `policy.go`，无法在白名单中释放；现在由配置提供：省略字段＝用内置默认 13 个目录（向后兼容、开箱安全），显式 `[]`＝释放全部封锁（风险自负），显式列出＝用自定义列表。策略层所有判定（`ValidateCommand` / `ValidateSftpPath` → `confinePath` → `isProtected`）改为接收该列表参数，引号剥离、复合参数拆分等既有安全逻辑不变。README 与示例配置同步说明三种写法与风险提示。
+
 ### Fixed
 - 修复**带 `sudo` 等前缀时用绝对路径调用命令被误拦**的问题。此前 `validateSegment` 的路径门禁遍历含前缀的原始 `fields[1:]`，命令本体路径（如群晖 `/var/packages/ContainerManager/target/usr/bin/docker`）会掉进"参数路径"范围，误命中 `/var` 系统目录硬封锁——导致同一条 docker 命令"不带 sudo 能跑、带 sudo 被拦"。现统一改为基于剥离前缀后的 `cmdFields[1:]`：写子命令判定与路径门禁都只看真实命令的参数；命令本体路径仅受 `allow_commands` 白名单约束（已由 `first` 校验），不被重复当作参数路径检查。
 - 被剥离的前缀 token（`sudo` / `-S` / 环境变量赋值等）不是传给真实命令的文件参数，跳过其路径检查不会放宽越权判定；`/etc` 挂载、`rm /etc`、引号绕过、复合命令夹带等既有一切拦截保持不变。
+- 修复**合法文件名带 `..` 被当成目录穿越误拦**：穿越判断由子串匹配 `strings.Contains(raw, "..")` 改为 `hasDotDot()` 按路径分量精确判断，`a..b`、`v1..2.tar.gz`、`Wan2.2..backup.tar.gz`、`find -name '*..*'` 等不再被拦；真正的 `..`、`/../x`、`a/../b` 仍全部硬拦截。
+- 修复 **`docker --mount src=` 绕过 `roots`**：`hostSidePaths()` 现在同时识别 `-v host:container`、`--volume=/host:/c`、`--mount type=bind,src=/host,dst=/c`，对宿主机侧路径做 roots 校验，同时不误拦 `-e FOO=/opt/x` 等环境变量赋值。
+- 修复**正常路径/参数被大面积误判越权**（本次回归 44 条正常写法中曾误拦 15 条）：
+  - `confinePath` 旧实现对所有"非绝对路径"参数一律按越权拒绝，导致 `sed 's/a/b/'`、`date +%Y/%m/%d`、`docker logs --since 2024/01/01`、`grep "foo/bar"`、`python3 -c "print(1/2)"`、`jq '.a / .b'`、`tar ... .`、`ls ./data` 等被拦。现仅对绝对路径做 roots 判定；相对路径与"含 `/` 但并非路径"的文本放行，与既有 `cat file`（无斜杠相对路径）行为一致，`..` 穿越与系统目录硬封锁仍在前置步骤拦截。
+  - `docker exec/run/create` 容器名之后的**容器内命令路径**（如 `docker exec -it c /bin/bash`）不再被宿主机 `protected_dirs` 误拦；容器名之前的宿主机挂载参数（`-v /etc:/c`、`--mount src=/etc`）仍严格校验，回归验证无绕过。
+  - `jq`/`awk`/`bc` 等表达式型命令里作为除号的独立 `/` token 不再被当成根目录引用；`ls /`、`rm -rf /` 仍照常拦截。
+- 修复 **`read_only` 漏放**：`docker exec c rm -rf /` / `docker run nginx rm -rf /` 的容器内写命令此前因 `hasWriteSubcommand` 只看 docker 子命令而未被识别，现纳入只读约束。
+
+### Changed
+- 文档与代码注释同步：README 新增「路径判定的已知边界」表格（相对路径、容器内路径、远程标识符的处理方式），并校正"相对路径越权一律拒绝""系统目录在任何模式下都封锁"两处与实现不符的描述；`config.DefaultProtectedDirs` 注释改为"目录权限启用时"生效。
 
 > 本次为未发布修复，未新建版本号 / Tag / Release。
 

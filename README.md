@@ -34,11 +34,12 @@
 | 配置只声明 | 程序自动负责 |
 |---|---|
 | `allow_commands`：允许哪些命令**首词** | 复合命令分段、命令分类、写子命令识别、sudo/env 前缀剥离 |
-| `roots`：受保护的根目录 | `..` 穿越拦截、相对路径越权、复合参数拆分、系统目录封锁 |
-| `dir_policy`：目录权限模式 | 读/写越界判定、系统目录硬封锁 |
+| `roots`：受保护的根目录 | `..` 穿越拦截、绝对路径越界、复合参数拆分 |
+| `dir_policy`：目录权限模式 | 读/写越界判定 |
 | `read_only`：是否只读 | 禁止一切写/改命令与有写副作用的子命令 |
+| `protected_dirs`：系统目录黑名单（省略即用内置 13 个） | 命中即拒、不可审批放宽、复合参数拆分后的逐片段检查 |
 
-因此你**不需要**在配置里写任何正则或黑名单。写一个命令名、一个根目录即可。
+绝大多数安全逻辑（分段、分类、穿越、前缀剥离、写子命令识别）不需要在配置里写任何正则。你要写的只有几个"意图"：命令名、根目录、以及可选的**系统目录黑名单** `protected_dirs`（想放开某些系统目录时才需要动它）。
 
 ---
 
@@ -142,8 +143,11 @@ go build -o ssh-mcp-go .                   # 编译
 | `approval_mode` | 字符串 | `"ask"` | 全局审批模式：`ask`(拦截时对话询问) / `deny`(直接返回 `PermissionDenied`，兼容无审批流的客户端)。可被 server 级覆盖。 |
 | `host_key_policy` | 字符串 | `"insecure"` | 主机密钥校验：`insecure`(不校验) / `known_hosts`(严格校验)。**填写未知值会直接拒绝连接**，不会静默降级为不校验。 |
 | `known_hosts_file` | 字符串 | `"~/.ssh/known_hosts"` | `known_hosts` 文件路径，支持 `~` 展开。`host_key_policy=known_hosts` 时生效。 |
+| `protected_dirs` | 字符串数组（绝对路径） | 内置 13 个系统目录 | **系统目录硬封锁黑名单**。命中即拒，且不可通过审批放宽。三种写法：省略＝用内置默认；显式 `[]`＝释放全部封锁（风险自负）；列出具体目录＝用自定义列表。详见 4.3。 |
 
 > 时长字段格式非法或为空时，自动回退到上表默认值。
+>
+> `protected_dirs` 特别说明：程序区分"字段省略"和"显式空数组"——**省略**（该行不写）用内置 13 个目录；**写 `protected_dirs = []`** 才会释放全部封锁。若只是想要默认安全，删掉整行即可。
 
 ### 4.2 `[[server]]` 服务器段（可多个）
 
@@ -169,9 +173,27 @@ go build -o ssh-mcp-go .                   # 编译
 | `strict` | 必须在 roots 内 | 必须在 roots 内 | 始终封锁 |
 | `read_beyond`（推荐） | 可超越 roots | 必须在 roots 内 | 始终封锁 |
 
-- **系统目录始终硬封锁**：`/etc` `/root` `/usr` `/bin` `/sbin` `/boot` `/sys` `/lib` `/lib64` `/proc` `/dev` `/var` `/volume1`。只要目录权限启用（`strict`/`read_beyond`），任何模式都不能通过审批放宽对这些目录的访问。
+- **系统目录硬封锁（可在配置中调整）**：内置黑名单 `/etc` `/root` `/usr` `/bin` `/sbin` `/boot` `/sys` `/lib` `/lib64` `/proc` `/dev` `/var` `/volume1`，由 `[defaults].protected_dirs` 提供。省略该字段即用这份内置列表；只要目录权限启用（`strict`/`read_beyond`），列表内的目录一律拒绝且不可通过审批放宽。
+  - **想放开某个系统目录**（例如群晖 docker 装在 `/var` 下、需要访问该路径）：在 `[defaults]` 里显式写 `protected_dirs`，去掉 `/var`。例如 `protected_dirs = ["/etc", "/root", "/usr", "/bin", "/sbin", "/boot", "/sys", "/lib", "/lib64", "/proc", "/dev", "/volume1"]`。
+  - **想关闭全部系统目录封锁**：写 `protected_dirs = []`。⚠️ 这会允许访问 `/etc/shadow` 等敏感路径，仅在你完全信任调用方时使用。
+  - 注意：放开系统目录只影响"系统目录硬封锁"这一道关，路径仍须满足 `roots` / `dir_policy` 的约束；二者是叠加关系。
 - **写/改命令**由程序内建集合识别（cp/mv/rm/mkdir/rsync/rclone/bash/sh/python3/pip/ssh/vi/sed/kill 等），不必在配置里标注；`docker rm/up/down`、`systemctl restart`、`curl -o`、`find -delete` 这类有写副作用的子命令同样被识别。
 - **复合参数**（`docker -v /etc:/etc`、`key=value`、`--mount a=b,c=d`）按 `:` `,` `=` 拆分逐片段检查，堵住用冒号绕过系统目录封锁的写法。
+
+#### 路径判定的已知边界（避免误拦）
+
+命令最终整条交给远端 shell 执行，静态策略无法知道远端 cwd，也不解析引号内的表达式语义。因此：
+
+| 参数形态 | 处理方式 |
+|---|---|
+| `/absolute/path` | **完整门禁**：命中 `protected_dirs` 一律拒；`strict` 下读/写都要求落在 `roots` 内，`read_beyond` 下仅写要求 |
+| 含 `..` 路径分量的任意参数 | 一律硬拦截（按分量精确判断，`a..b`、`v1..2.tar.gz`、`Wan2.2..backup` 等合法文件名**不会**被误判） |
+| 相对路径（`./data`、`dir/file`） | 不做 `roots` 判定（依赖远端 cwd），与 `cat file` 这类无斜杠相对路径行为一致；仍拦 `..` 穿越 |
+| 含 `/` 但并非路径的文本 | 放行：`sed 's/a/b/'`、`date +%Y/%m/%d`、`docker logs --since 2024/01/01`、`grep "foo/bar"`、`jq '.a / .b'`、`tar ... .` 等 |
+| `docker exec/run/create` 容器名之后的容器内命令路径 | 不受宿主机 `roots`/系统目录约束（如 `docker exec -it c /bin/bash`）；但容器名**之前**的宿主机挂载参数（`-v /etc:/c`、`--mount src=/etc`）仍严格校验 |
+| `remote:path`（rclone / docker cp 等） | `roots` 只校验冒号前的宿主机侧片段；冒号后路径不做 roots 判定，但恰好以 `/etc` 等系统目录开头时仍会被 `protected_dirs` 命中（可按需调整黑名单） |
+
+> 想让门禁真正生效，**请尽量用绝对路径**；相对路径只做穿越与系统目录检查。本服务是意图级门禁，不是沙箱（见 8. 安全模型）。
 
 ### 4.4 完整配置示例
 
@@ -194,6 +216,9 @@ keepalive_count_max = 3
 max_output_bytes    = 20971520
 approval_mode       = "ask"
 host_key_policy     = "insecure"
+# protected_dirs 省略即用内置 13 个系统目录；不必写。
+# 只有想调整系统目录封锁时才加，例如释放 /var 给群晖 docker：
+# protected_dirs = ["/etc", "/root", "/usr", "/bin", "/sbin", "/boot", "/sys", "/lib", "/lib64", "/proc", "/dev", "/volume1"]
 
 [[server]]
 name     = "synology-nas"
@@ -315,8 +340,8 @@ read_only  = false
 2. **危险语法硬拒绝**：`$()`、反引号、进程替换 `<( >(`、未闭合引号一律拒绝，不进审批流。
 3. **命令首词白名单 + 前缀剥离**：`allow_commands` 精确匹配；`sudo`/`env`/`nohup`/`setsid`/`nice`/`command` 等前缀剥离后用真实命令校验，防止借包装命令绕过。
 4. **写命令与写子命令识别**：内建写/改命令集合，以及 `docker rm/up/down`、`systemctl restart`、`curl -o`、`find -delete` 等带写副作用的子命令，均受 `read_only` 与 roots 约束。
-5. **路径门禁**：按 `dir_policy` 区分读/写；相对路径越权、`..` 穿越一律拒绝；要求 roots 内的绝对路径。复合参数按 `:` `,` `=` 拆分，逐片段做系统目录检查，堵住冒号绕过。
-6. **系统目录硬封锁**：13 个系统目录始终禁止，审批也无法放宽。
+5. **路径门禁**：按 `dir_policy` 区分读/写；绝对路径要求落在 roots 内，`..` 穿越与系统目录一律硬拦截。复合参数按 `:` `,` `=` 拆分逐片段检查，堵住冒号绕过；`-v host:container`、`--mount src=...` 的宿主机侧路径同样受 roots 约束。相对路径与"含 `/` 但不是路径"的参数（sed 表达式、日期格式、正则、jq 除号、引号内字符串等）不做 roots 判定，详见 4.3「路径判定的已知边界」。
+6. **系统目录硬封锁**：`dir_policy` 启用时，`protected_dirs` 黑名单（默认 13 个系统目录）内的路径一律禁止，审批也无法放宽；该列表可在配置里调整或释放，`dir_policy=off` 则整体关闭目录门禁。
 7. **最小放宽**：审批只建议追加单个命令名或目录，不整体放开；推断为 `/` 时不自动建议（避免一键放开整个文件系统）。
 8. **主机密钥校验**：可选 `known_hosts` 严格校验防中间人；未知策略值 fail-closed 拒绝连接。
 9. **审批兜底校验**：放行后重试前再次跑策略，铁律不可绕过；重试保留原 `timeout`，`dir-sync` 上传方向按**写**校验。
@@ -336,8 +361,8 @@ read_only  = false
 
 ### 场景 B：命令/路径被拦截
 
-1. 读取工具返回的拦截说明，展示给用户。若说明是"策略硬拦截（不可通过审批放宽）"，说明这是铁律，请直接改命令或路径，**不要**尝试审批。
-2. 用户同意 → 调 `approve_last`；拒绝 → 调 `deny_last`。**不要**自行编辑配置绕过。
+1. 读取工具返回的拦截说明，展示给用户。若说明是"策略硬拦截（不可通过审批放宽）"，说明命中了铁律，不可审批；常见一类是"命中系统目录"，此时若用户明确需要访问该目录（如群晖 docker 的 `/var`），可在用户同意后手动编辑 `[defaults].protected_dirs` 把该目录移出黑名单，保存后热重载生效——这是正当的配置调整，而非绕过。
+2. 对于有放宽建议的拦截（命令名/根目录），用户同意 → 调 `approve_last`；拒绝 → 调 `deny_last`。不要绕过用户的明确意愿自行放宽。
 3. 也可先用 `pending_approval` 确认待审批内容与剩余有效期（10 分钟内有效，过期需重新触发操作）。
 
 ### 参数填写要点

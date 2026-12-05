@@ -227,7 +227,7 @@ func (h *Handler) executeCommand(args map[string]any) CallResult {
 	if !ok {
 		return errResult("未找到可用服务器" + h.noServerHint())
 	}
-	res := policy.ValidateCommand(srv.AllowCommands, srv.Roots, srv.ReadOnly, srv.DirPolicy, cmd)
+	res := policy.ValidateCommand(srv.AllowCommands, srv.Roots, h.cfg.ProtectedDirs(), srv.ReadOnly, srv.DirPolicy, cmd)
 	if !res.Allowed {
 		return h.blockedResult(srv, approval.KindCommand, "execute-command", cmd,
 			res.AddCommand, res.AddRoot, res.Reason, args)
@@ -268,7 +268,7 @@ func (h *Handler) approveLast() CallResult {
 		}
 		// Append* 内部已 Reload，重新取最新策略做兜底校验
 		srv, _ = h.cfg.ServerByName(r.Server)
-		if res := policy.ValidateCommand(srv.AllowCommands, srv.Roots, srv.ReadOnly, srv.DirPolicy, r.Detail); res.Blocked {
+		if res := policy.ValidateCommand(srv.AllowCommands, srv.Roots, h.cfg.ProtectedDirs(), srv.ReadOnly, srv.DirPolicy, r.Detail); res.Blocked {
 			return errResult("即使已放宽策略，该命令仍被拦截: " + res.Reason + "\n命令: " + r.Detail)
 		}
 		client, ce := h.connect(srv)
@@ -292,7 +292,7 @@ func (h *Handler) approveLast() CallResult {
 		// 在 read_beyond 下会错误放行越界的写路径。
 		op := h.approvalOp(r)
 		srv, _ = h.cfg.ServerByName(r.Server)
-		if pr := policy.ValidateSftpPath(srv.Roots, srv.DirPolicy, op, r.Detail); !pr.Allowed {
+		if pr := policy.ValidateSftpPath(srv.Roots, h.cfg.ProtectedDirs(), srv.DirPolicy, op, r.Detail); !pr.Allowed {
 			return errResult("即使已放宽策略，该路径仍被拦截: " + pr.Reason + ": " + r.Detail)
 		}
 		// dir-sync 自带连接与完整校验，直接重放原始参数
@@ -435,7 +435,7 @@ func (h *Handler) serverStatus(args map[string]any) CallResult {
 	}
 	var sb strings.Builder
 	for _, c := range []string{"uptime", "df -h", "free -m"} {
-		if res := policy.ValidateCommand(srv.AllowCommands, srv.Roots, srv.ReadOnly, srv.DirPolicy, c); res.Blocked {
+		if res := policy.ValidateCommand(srv.AllowCommands, srv.Roots, h.cfg.ProtectedDirs(), srv.ReadOnly, srv.DirPolicy, c); res.Blocked {
 			fmt.Fprintf(&sb, "$ %s\n[跳过：未通过命令策略] %s\n", c, res.Reason)
 			continue
 		}
@@ -461,7 +461,7 @@ func (h *Handler) listRemote(args map[string]any) CallResult {
 			path = "/"
 		}
 	}
-	pr := policy.ValidateSftpPath(srv.Roots, srv.DirPolicy, "read", path)
+	pr := policy.ValidateSftpPath(srv.Roots, h.cfg.ProtectedDirs(), srv.DirPolicy, "read", path)
 	if !pr.Allowed {
 		return h.blockedResult(srv, approval.KindRemotePath, "list-remote", path, "", pr.AddRoot, pr.Reason, args)
 	}
@@ -486,7 +486,7 @@ func (h *Handler) upload(args map[string]any) CallResult {
 	if local == "" || remote == "" {
 		return errResult("缺少参数 local 或 remote")
 	}
-	pr := policy.ValidateSftpPath(srv.Roots, srv.DirPolicy, "write", remote)
+	pr := policy.ValidateSftpPath(srv.Roots, h.cfg.ProtectedDirs(), srv.DirPolicy, "write", remote)
 	if !pr.Allowed {
 		return h.blockedResult(srv, approval.KindRemotePath, "upload", remote, "", pr.AddRoot, pr.Reason, args)
 	}
@@ -510,7 +510,7 @@ func (h *Handler) download(args map[string]any) CallResult {
 	if local == "" || remote == "" {
 		return errResult("缺少参数 remote 或 local")
 	}
-	pr := policy.ValidateSftpPath(srv.Roots, srv.DirPolicy, "read", remote)
+	pr := policy.ValidateSftpPath(srv.Roots, h.cfg.ProtectedDirs(), srv.DirPolicy, "read", remote)
 	if !pr.Allowed {
 		return h.blockedResult(srv, approval.KindRemotePath, "download", remote, "", pr.AddRoot, pr.Reason, args)
 	}
@@ -547,7 +547,7 @@ func (h *Handler) dirSync(args map[string]any) CallResult {
 	if direction == "download" {
 		remotePath, op = src, "read"
 	}
-	pr := policy.ValidateSftpPath(srv.Roots, srv.DirPolicy, op, remotePath)
+	pr := policy.ValidateSftpPath(srv.Roots, h.cfg.ProtectedDirs(), srv.DirPolicy, op, remotePath)
 	if !pr.Allowed {
 		return h.blockedResult(srv, approval.KindRemotePath, "dir-sync", remotePath, "", pr.AddRoot, pr.Reason, args)
 	}

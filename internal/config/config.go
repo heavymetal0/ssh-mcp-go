@@ -38,6 +38,14 @@ type Defaults struct {
 	//   known_hosts —— 用 known_hosts 文件严格校验，文件不存在或密钥不匹配则拒绝连接
 	HostKeyPolicy  string `toml:"host_key_policy"`
 	KnownHostsFile string `toml:"known_hosts_file"`
+
+	// ProtectedDirs 是系统目录硬封锁黑名单（绝对路径前缀）。只要目录权限启用
+	// （strict/read_beyond），落在这些目录内的路径一律拒绝，且不可通过审批放宽。
+	// 语义（区分"省略"与"显式空"，go-toml 会保留该区分）：
+	//   - 字段省略(nil) → 用内置 DefaultProtectedDirs（向后兼容、开箱安全）；
+	//   - 显式 []       → 释放全部系统目录封锁（用户自主，风险自负）；
+	//   - 显式列出     → 用该列表替换默认值。
+	ProtectedDirs []string `toml:"protected_dirs"`
 }
 
 // Server 对应 TOML 的 [[server]] 段。
@@ -101,6 +109,18 @@ func (c *Config) normalize() {
 			c.Servers[i].AllowCommands = append([]string(nil), DefaultAllowCommands...)
 		}
 	}
+	// nil（字段省略）才填默认；显式 [] 表示用户要释放封锁，保持空。
+	if c.Defaults.ProtectedDirs == nil {
+		c.Defaults.ProtectedDirs = append([]string(nil), DefaultProtectedDirs...)
+	}
+}
+
+// DefaultProtectedDirs 是内置的系统目录硬封锁黑名单（省略 protected_dirs 时使用）。
+// 目录权限启用（dir_policy=strict/read_beyond）时，这些目录不允许命令参数或
+// SFTP 访问命中，审批也无法放宽；dir_policy=off 表示整体关闭目录门禁。
+var DefaultProtectedDirs = []string{
+	"/etc", "/root", "/usr", "/bin", "/sbin", "/boot", "/sys", "/lib",
+	"/lib64", "/proc", "/dev", "/var", "/volume1",
 }
 
 // DefaultAllowCommands 是内置的开箱即用命令白名单（首词，纯命令名，无正则）。
@@ -146,6 +166,7 @@ func DefaultDefaults() Defaults {
 		MaxOutputBytes:    20971520,
 		Transport:         "exec",
 		HostKeyPolicy:     "insecure",
+		ProtectedDirs:     append([]string(nil), DefaultProtectedDirs...),
 	}
 }
 
@@ -159,6 +180,16 @@ func (c *Config) defaultsSnapshot() Defaults {
 
 // DefaultsSnapshot 返回 defaults 的线程安全快照，供其他包读取。
 func (c *Config) DefaultsSnapshot() Defaults { return c.defaultsSnapshot() }
+
+// ProtectedDirs 返回系统目录黑名单的线程安全副本，供策略层判定使用。
+// 用 make+copy 而非 append(nil,...)，确保"显式空列表"仍是长度为 0 的非 nil
+// slice，忠实反映配置意图（尽管策略层遍历时不区分 nil 与空）。
+func (c *Config) ProtectedDirs() []string {
+	src := c.defaultsSnapshot().ProtectedDirs
+	out := make([]string, len(src))
+	copy(out, src)
+	return out
+}
 
 // NeedSetup 返回当前是否缺少可用服务器配置（线程安全）。
 func (c *Config) NeedSetup() bool {

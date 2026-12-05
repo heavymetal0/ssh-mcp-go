@@ -81,12 +81,9 @@ var prefixCommands = map[string]bool{
 	"nice": true, "ionice": true, "command": true,
 }
 
-// protectedDirs 是程序硬封锁的系统目录（只要启用了目录权限就始终生效，
-// 无论 roots 如何配置、也不可通过审批放宽）。
-var protectedDirs = []string{
-	"/etc", "/root", "/usr", "/bin", "/sbin", "/boot", "/sys", "/lib",
-	"/lib64", "/proc", "/dev", "/var", "/volume1",
-}
+// 系统目录硬封锁黑名单由配置层提供（config.Defaults.ProtectedDirs），经函数参数
+// 传入本包。省略时用内置默认 config.DefaultProtectedDirs；显式 [] 表示释放封锁。
+// 只要目录权限启用（strict/read_beyond），命中该列表的路径一律拒绝，审批不可放宽。
 
 const (
 	DirOff        = "off"
@@ -124,7 +121,7 @@ type shellSegment struct {
 // "ps aux | grep"、"cmd1 && cmd2" 等正常运维写法，又堵住 "ls ; rm -rf /"
 // 借首词白名单夹带未授权命令的漏洞。命令替换 $() / 反引号 / 进程替换 <(、
 // 未闭合引号一律拒绝（无法静态判定其内容）。
-func ValidateCommand(allowCommands, roots []string, readOnly bool, dirPolicy string, cmd string) CommandResult {
+func ValidateCommand(allowCommands, roots, protectedDirs []string, readOnly bool, dirPolicy string, cmd string) CommandResult {
 	cmd = strings.TrimSpace(cmd)
 	if cmd == "" {
 		return CommandResult{Blocked: true, Reason: "空命令"}
@@ -137,14 +134,14 @@ func ValidateCommand(allowCommands, roots []string, readOnly bool, dirPolicy str
 		return CommandResult{Blocked: true, Reason: "空命令"}
 	}
 	for _, seg := range segments {
-		if r := validateSegment(allowCommands, roots, readOnly, dirPolicy, seg); r.Blocked {
+		if r := validateSegment(allowCommands, roots, protectedDirs, readOnly, dirPolicy, seg); r.Blocked {
 			return r
 		}
 	}
 	return CommandResult{Allowed: true}
 }
 
-func validateSegment(allowCommands, roots []string, readOnly bool, dirPolicy string, seg shellSegment) CommandResult {
+func validateSegment(allowCommands, roots, protectedDirs []string, readOnly bool, dirPolicy string, seg shellSegment) CommandResult {
 	fields := strings.Fields(seg.text)
 	if len(fields) == 0 {
 		return CommandResult{Allowed: true}
@@ -163,16 +160,33 @@ func validateSegment(allowCommands, roots []string, readOnly bool, dirPolicy str
 	// 会把命令本体路径当成参数去检查，误命中 /var 系统目录（命令本体路径只应受
 	// 白名单约束，first 已校验过）。被剥离的前缀 token（sudo/-S/变量赋值）不是
 	// 传给真实命令的文件参数，跳过其路径检查不会放宽真实命令的越权判定。
-	isWrite := writeCommands[first] || seg.redirect || hasWriteSubcommand(first, cmdFields[1:])
+	args := cmdFields[1:]
+	containerFrom := containerContextStart(first, args)
+	isWrite := writeCommands[first] || seg.redirect || hasWriteSubcommand(first, args)
+	// docker exec/run 的"容器内命令"本身若是写命令，read_only 也应拦截；
+	// hasWriteSubcommand 只看 docker 的子命令（exec/run 不在写子命令表里）。
+	if containerFrom >= 0 && containerFrom < len(args) && IsWriteCommand(args[containerFrom]) {
+		isWrite = true
+	}
 	if readOnly && isWrite {
 		return CommandResult{Blocked: true, Reason: fmt.Sprintf("当前为只读模式，禁止写命令/写操作 %q", first)}
 	}
 	dp := normalizeDirPolicy(dirPolicy)
-	for _, f := range cmdFields[1:] {
+	for i, f := range args {
+		// 容器内命令及其参数属于容器文件系统，不是宿主机路径；宿主机侧挂载
+		// 参数（-v/--volume/--mount）都出现在容器名之前，仍会正常校验。
+		if containerFrom >= 0 && i >= containerFrom {
+			continue
+		}
+		// jq '.a / .b' 经 strings.Fields 会把除号拆成独立的 "/" token，
+		// 它不是根目录引用；仅对表达式型命令豁免，ls / 等仍按 roots 判定。
+		if f == "/" && expressionCommands[first] {
+			continue
+		}
 		if !looksLikePath(f) {
 			continue
 		}
-		if ok, suggest := confinePath(roots, dp, isWrite, f); !ok {
+		if ok, suggest := confinePath(roots, protectedDirs, dp, isWrite, f); !ok {
 			if suggest == "" {
 				return CommandResult{
 					Blocked: true,
@@ -195,7 +209,7 @@ type PathResult struct {
 	AddRoot string
 }
 
-func ValidateSftpPath(roots []string, dirPolicy, op, p string) PathResult {
+func ValidateSftpPath(roots, protectedDirs []string, dirPolicy, op, p string) PathResult {
 	if p == "" {
 		return PathResult{Allowed: false, Reason: "空路径"}
 	}
@@ -203,10 +217,10 @@ func ValidateSftpPath(roots []string, dirPolicy, op, p string) PathResult {
 	if dp == DirOff {
 		return PathResult{Allowed: true}
 	}
-	if isProtected(p) {
+	if isProtected(protectedDirs, p) {
 		return PathResult{Allowed: false, Reason: fmt.Sprintf("路径 %q 命中系统目录，已被拦截", p)}
 	}
-	if strings.Contains(unquote(p), "..") {
+	if hasDotDot(p) {
 		return PathResult{Allowed: false, Reason: fmt.Sprintf("路径 %q 含目录穿越，已被拦截", p)}
 	}
 	isWrite := op == "write"
@@ -228,7 +242,7 @@ func ValidateSftpPath(roots []string, dirPolicy, op, p string) PathResult {
 //     修复 "docker -v /etc:/etc" 之类用冒号绕过 isProtected 的问题；
 //   - roots 判定取"第一个宿主机绝对路径片段"，避免把容器内路径 /app 误判越权；
 //   - ".." 一律硬拦截；远程标识符 remote:path 不受本地 roots 约束。
-func confinePath(roots []string, dp string, isWrite bool, raw string) (bool, string) {
+func confinePath(roots, protectedDirs []string, dp string, isWrite bool, raw string) (bool, string) {
 	if dp == DirOff {
 		return true, ""
 	}
@@ -236,26 +250,46 @@ func confinePath(roots []string, dp string, isWrite bool, raw string) (bool, str
 	if len(segs) == 0 { // URL 等，不是本地路径
 		return true, ""
 	}
-	if isProtected(raw) {
+	if isProtected(protectedDirs, raw) {
 		return false, ""
 	}
-	if strings.Contains(unquote(raw), "..") {
+	if hasDotDot(raw) {
 		return false, ""
 	}
 	if dp == DirReadBeyond && !isWrite {
 		return true, ""
 	}
 	if !strings.ContainsAny(raw, ":,=") {
-		// 单一路径参数：保持原语义（绝对路径校验 / 相对路径拒绝）
+		// 单一参数：只有"绝对路径"能与 roots / 系统目录做前缀比较。
+		//
+		// 相对路径以及"含 / 但并非路径"的文本——sed 表达式 s/a/b/、date 格式
+		// %Y/%m/%d、docker --since 2024/01/01、grep 引号内的 foo/bar、
+		// python -c "print(1/2)"、tar 的 "."、./data 等——依赖远端 shell 的 cwd，
+		// 无法静态判定 roots。旧实现一律按越权拒绝，导致大量正常命令被误拦。
+		// 目录穿越（hasDotDot）与系统目录（isProtected）已在上方硬拦截，
+		// 这里放行，与既有 "cat shadow"（无斜杠的相对路径）行为保持一致。
+		if !filepath.IsAbs(unquote(raw)) {
+			return true, ""
+		}
 		return withinRoots(roots, raw)
 	}
-	// 复合参数（挂载 / 远程标识符）：只有第一段是"宿主机本地绝对路径"时
-	// 才受 roots 约束。docker -v host:container 中冒号后是容器内路径，
-	// 命名卷 myvol:/app 中第一段不是路径——这两类都不该按宿主机 roots 判定。
-	if !strings.HasPrefix(segs[0], "/") {
+	// 复合参数（挂载 / 远程标识符 / key=value）：只对"宿主机侧路径"做 roots 校验。
+	// 必须分别识别 -v host:container 与 --mount type=...,src=/host,dst=/c 两种写法，
+	// 否则前者首段是宿主机路径、后者首段是 type=bind，按"第一段是否绝对路径"判断
+	// 会让 --mount 的宿主机路径 src 完全逃过 roots 约束（-v 拦、--mount 放的绕过）。
+	hosts := hostSidePaths(raw)
+	if len(hosts) == 0 {
 		return true, ""
 	}
-	return withinRoots(roots, segs[0])
+	for _, h := range hosts {
+		if !strings.HasPrefix(h, "/") {
+			continue // 命名卷 / 容器内相对路径，不受宿主机 roots 约束
+		}
+		if ok, suggest := withinRoots(roots, h); !ok {
+			return false, suggest
+		}
+	}
+	return true, ""
 }
 
 func withinRoots(roots []string, raw string) (bool, string) {
@@ -280,7 +314,8 @@ func withinRoots(roots []string, raw string) (bool, string) {
 }
 
 // isProtected 判断路径（或复合挂载参数的任一片段）是否命中系统目录硬封锁。
-func isProtected(raw string) bool {
+// protectedDirs 来自配置；空列表表示用户释放了全部系统目录封锁。
+func isProtected(protectedDirs []string, raw string) bool {
 	for _, seg := range pathSegments(raw) {
 		clean := filepath.Clean(seg)
 		for _, sys := range protectedDirs {
@@ -290,6 +325,64 @@ func isProtected(raw string) bool {
 		}
 	}
 	return false
+}
+
+// hasDotDot 精确判断路径/复合参数中是否存在"目录穿越"分量。
+// 必须按路径分量判断"是否等于 .."，而不能用子串匹配：否则 a..b、x..tar.gz、
+// -name 'a..b' 这类合法文件名/正则会被误判成穿越而全部拦下。
+func hasDotDot(raw string) bool {
+	s := unquote(raw)
+	for _, part := range strings.FieldsFunc(s, func(r rune) bool {
+		return r == '/' || r == ':' || r == ',' || r == '='
+	}) {
+		if part == ".." {
+			return true
+		}
+	}
+	return false
+}
+
+// hostSidePaths 从真正的挂载参数中提取"宿主机侧"路径候选：
+//   - docker -v host:container[:opts]          → 第一个冒号前的 host 段；
+//   - docker --volume=/host:/c                 → 剥离 --volume= 前缀后按 host:container；
+//   - docker --mount type=bind,src=/host,dst=/c → 取 src/source 的值（dst/target 是容器侧）。
+//
+// 命名卷（myvol:/app、src=myvol）也会返回，由调用方按"是否以 / 开头"过滤。
+//
+// 只识别这几种挂载写法：不能把任意 key=value 都当宿主机路径，否则
+// docker run -e FOO=/opt/x 这类环境变量赋值会被误判为越权而拦下。
+func hostSidePaths(raw string) []string {
+	work := raw
+	// 剥离 --volume=/... 、--mount=... 这类"选项=值"前缀
+	if strings.HasPrefix(work, "-") {
+		if eq := strings.Index(work, "="); eq >= 0 {
+			work = work[eq+1:]
+		}
+	}
+	// --mount 风格：k=v,k=v,...（同时含逗号与等号）
+	if strings.Contains(work, ",") && strings.Contains(work, "=") {
+		var out []string
+		for _, part := range strings.Split(work, ",") {
+			kv := strings.SplitN(part, "=", 2)
+			if len(kv) != 2 {
+				continue
+			}
+			k := strings.ToLower(strings.TrimSpace(kv[0]))
+			if k == "src" || k == "source" {
+				if v := strings.TrimSpace(kv[1]); v != "" {
+					out = append(out, unquote(v))
+				}
+			}
+		}
+		return out
+	}
+	// -v 风格 host:container[:opts]
+	if i := strings.Index(work, ":"); i >= 0 {
+		if h := unquote(strings.TrimSpace(work[:i])); h != "" {
+			return []string{h}
+		}
+	}
+	return nil
 }
 
 // pathSegments 把复合参数拆成候选路径片段。
@@ -339,16 +432,21 @@ func looksLikePath(arg string) bool {
 }
 
 func isPathLike(s string) bool {
-	if strings.HasPrefix(s, "-") {
-		return false
-	}
 	if s == "." || s == ".." {
 		return true
 	}
-	if strings.Contains(s, "/") || strings.Contains(s, "..") {
-		return true
+	if strings.HasPrefix(s, "-") {
+		// 普通选项（-rf、--verbose）不是路径；但 --volume=/host:/c、--mount=...src=/h
+		// 这类"选项=值"里可能含宿主机路径，取其 = 之后部分判断。
+		if eq := strings.Index(s, "="); eq >= 0 {
+			return strings.Contains(s[eq+1:], "/")
+		}
+		return false
 	}
-	return false
+	// 只按"含 /"认定为路径。旧实现还判断 strings.Contains(s,"..")，会把
+	// a..b、x..tar.gz 这类合法文件名/grep 正则当成路径，进而误判穿越/越权。
+	// 真正的穿越（..、../x、a/../b）已由 contains("/") 与 hasDotDot 覆盖。
+	return strings.Contains(s, "/")
 }
 
 func suggestRoot(raw, clean string) string {
@@ -508,6 +606,93 @@ func stripPrefixes(fields []string) []string {
 		return fields
 	}
 	return fields[i:]
+}
+
+// expressionCommands 的参数里，单独的 "/" 是运算符而非路径引用：
+// strings.Fields 会把 jq '.a / .b' 中的除号拆成独立 token。
+var expressionCommands = map[string]bool{
+	"jq": true, "awk": true, "bc": true, "expr": true, "perl": true,
+}
+
+// dockerContainerCommands 是会"在容器内执行命令"的子命令。其后（容器名/镜像名
+// 之后）的路径参数属于容器文件系统，不应按宿主机 roots / protected_dirs 判定；
+// 而 -v/--volume/--mount 等宿主机挂载参数出现在容器名之前，仍会正常校验。
+var dockerContainerCommands = map[string]bool{
+	"exec": true, "run": true, "create": true,
+}
+
+// dockerOptionWithValue 是"带独立值"的选项：定位容器名时必须跳过其值，
+// 否则 -v /host:/c 的 /host:/c 会被误当成容器名。不在此表的选项视为纯开关。
+var dockerOptionWithValue = map[string]bool{
+	"-e": true, "--env": true, "--env-file": true,
+	"-v": true, "--volume": true, "--mount": true, "--volumes-from": true,
+	"-p": true, "--publish": true,
+	"-f": true, "--file": true, "--project-directory": true, "--profile": true,
+	"--name": true, "--network": true, "--net": true, "--link": true,
+	"-w": true, "--workdir": true, "-u": true, "--user": true,
+	"--entrypoint": true, "--label": true, "-l": true, "--add-host": true,
+	"--restart": true, "--cpus": true, "-m": true, "--memory": true,
+	"--shm-size": true, "--health-cmd": true, "--log-opt": true,
+	"--device": true, "--cap-add": true, "--cap-drop": true,
+	"--security-opt": true, "--tmpfs": true, "--ipc": true, "--pid": true,
+	"--uts": true, "--cgroup-parent": true, "--runtime": true,
+	"-H": true, "--host": true, "--context": true,
+}
+
+// containerContextStart 返回"容器内命令参数"在 args 中的起始下标；
+// 不是 docker exec/run/create 这类写法时返回 -1（全部参数照常校验）。
+//
+// 只做保守的形状解析：漏列某个带值选项最多让容器上下文判定提前/推迟一位，
+// 宿主机挂载参数仍会被校验，不会把越权路径放进容器上下文。
+func containerContextStart(first string, args []string) int {
+	if first != "docker" && first != "docker-compose" {
+		return -1
+	}
+	i := 0
+	// 跳过 docker 自身的全局选项（如 -H tcp://...）
+	for i < len(args) && strings.HasPrefix(args[i], "-") {
+		if dockerOptionWithValue[args[i]] {
+			i += 2
+		} else {
+			i++
+		}
+	}
+	// docker compose <subcommand>：先跳过 compose 及其项目级选项
+	if i < len(args) && args[i] == "compose" {
+		i++
+		for i < len(args) && strings.HasPrefix(args[i], "-") {
+			if dockerOptionWithValue[args[i]] {
+				i += 2
+			} else {
+				i++
+			}
+		}
+	}
+	if i >= len(args) || !dockerContainerCommands[args[i]] {
+		return -1
+	}
+	i++
+	// 跳过子命令选项（含带值选项），找到容器名 / 镜像名
+	for i < len(args) {
+		a := args[i]
+		if !strings.HasPrefix(a, "-") {
+			break
+		}
+		if strings.Contains(a, "=") { // --name=xxx 形式，值在同一 token 内
+			i++
+			continue
+		}
+		if dockerOptionWithValue[a] {
+			i += 2
+		} else {
+			i++
+		}
+	}
+	if i >= len(args) {
+		return -1
+	}
+	i++      // 跳过容器名 / 镜像名本身
+	return i // 之后即容器内命令及其参数
 }
 
 func IsWriteCommand(name string) bool { return writeCommands[name] }

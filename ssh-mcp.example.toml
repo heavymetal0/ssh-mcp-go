@@ -35,6 +35,18 @@ transport           = "exec"
 host_key_policy  = "insecure"
 # known_hosts_file = "~/.ssh/known_hosts"   # 留空即用此默认路径
 
+# 系统目录硬封锁黑名单（绝对路径前缀）：只要目录权限启用（strict/read_beyond），
+# 命令路径参数与 SFTP 路径命中列表内任一目录即拒绝，且不可通过审批放宽。
+# 三种写法：
+#   1) 省略本行        —— 用内置默认 13 个目录（开箱安全，推荐保持默认）；
+#   2) 显式列出        —— 用自定义列表，例如放开群晖 docker 的 /var：
+#      protected_dirs = ["/etc", "/root", "/usr", "/bin", "/sbin", "/boot", "/sys", "/lib", "/lib64", "/proc", "/dev", "/volume1"]
+#   3) protected_dirs = []  —— 释放全部系统目录封锁（⚠️ 可访问 /etc/shadow 等，
+#      仅在你完全信任调用方时使用）。
+# 注意：放开系统目录后，路径仍须满足 roots / dir_policy 约束，二者叠加。
+# 内置默认：/etc /root /usr /bin /sbin /boot /sys /lib /lib64 /proc /dev /var /volume1
+# protected_dirs = [...]
+
 # 审批模式（关键功能）：被策略拦截时工具如何响应。
 #   ask   —— 默认：以对话式交互询问是否追加命令名/根目录（需调用 approve_last / deny_last）
 #            pending 请求有效期 10 分钟，只保留最近一条。
@@ -84,7 +96,7 @@ allow_commands = [
 ]
 
 # 受保护的根目录：命令参数中的路径与所有 SFTP 操作默认必须落在这些目录内。
-# 程序自动拦截 ".." 穿越、相对路径越权，并硬封锁 /etc /root /volume1 等 13 个系统目录。
+# 程序自动拦截 ".." 穿越、相对路径越权；系统目录由上方 protected_dirs 黑名单封锁。
 # 复合参数（如 docker -v /etc:/etc、key=value、--mount a=b,c=d）会按 : , = 拆分
 # 逐片段检查，堵住用冒号绕过系统目录封锁的写法。无需在配置里写任何黑名单。
 roots = ["/volume/docker/"]
